@@ -28,6 +28,7 @@ jobs:
   build_job:
     name: Build Helium for macOS
     runs-on: ${{ inputs.os }}
+    timeout-minutes: 270
     outputs:
       status: ${{ steps.build.outputs.status }}
     steps:
