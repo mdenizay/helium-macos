@@ -7,7 +7,9 @@ if [ "$(uname -m)" = x86_64 ]; then
   # and CMake from source in every job. Provide the few tools used here instead.
   _dir="$(cd "$(dirname "$0")" && pwd)"
   sudo mkdir -p /usr/local/bin
-  sudo ln -sf /usr/bin/readlink /usr/local/bin/greadlink
+  # Not a symlink: this binary is also `stat` and goes by the name it is run as.
+  printf '#!/bin/sh\nexec /usr/bin/readlink "$@"\n' | sudo tee /usr/local/bin/greadlink > /dev/null
+  sudo chmod 755 /usr/local/bin/greadlink
   sudo install -m 755 "$_dir/timeout_shim.py" /usr/local/bin/timeout
   command -v zstd sha256sum md5sum sha1sum
   [ "$(greadlink -f /tmp)" = /private/tmp ]
