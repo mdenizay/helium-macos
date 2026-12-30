@@ -1,0 +1,53 @@
+name: Build Helium Spaces
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_run:
+        description: "Run ID of a finished full build to build on top of (empty: full build)"
+        required: false
+        default: ""
+
+jobs:
+  full:
+    if: ${{ inputs.base_run == '' }}
+    uses: ./.github/workflows/building.yml
+    with:
+      arch: arm64
+      os: macos-latest
+
+  # Applies patches/spaces on top of a full build's tree, rebuilding only what changed.
+  incremental:
+    if: ${{ inputs.base_run != '' }}
+    runs-on: macos-latest
+    env:
+      HELIUM_SKIP_CHECKPOINT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-environment
+      - uses: actions/download-artifact@v4
+        with:
+          name: github_build_artifact_arm64
+          run-id: ${{ inputs.base_run }}
+          github-token: ${{ github.token }}
+      - run: ./github_unpack_archive.sh
+      - name: Apply patches
+        run: |
+          for p in patches/spaces/*.patch; do
+            patch -p1 --no-backup-if-mismatch -d build/src < "$p"
+          done
+      - uses: ./.github/actions/do-build
+        with:
+          arch: arm64
+          GITHUB_TOKEN: ${{ github.token }}

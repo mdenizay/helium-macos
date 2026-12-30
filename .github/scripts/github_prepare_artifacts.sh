@@ -7,8 +7,22 @@ _root_dir="$(dirname "$(greadlink -f "$0")")"
 _main_repo="$_root_dir/helium-chromium"
 _src_dir="$_root_dir/build/src"
 
+# Fork builds have no signing secrets: ship the app and Chromium's packaging
+# inputs unsigned, they are signed on the machine that installs them.
+if [ -f "$_root_dir/build_finished_$_target_cpu.log" ] && [ -z "${MACOS_CERTIFICATE:-}" ]; then
+  _file_name="helium_spaces_${_target_cpu}.tar.zst"
+  mkdir -p "$_root_dir/release_asset"
+  cd "$_src_dir/out/Default"
+  xattr -cs Helium.app
+  tar -c -f - Helium.app "Helium Packaging" chromedriver \
+    | zstd -11 -T0 -o "$_root_dir/release_asset/$_file_name"
+  cd "$_root_dir"
+  sha256sum "release_asset/$_file_name" | tee "$_file_name.hashes.md"
+  echo "file_name=$_file_name" >> $GITHUB_OUTPUT
+  rm "$_root_dir/build_finished_$_target_cpu.log"
+
 # If build finished successfully
-if [ -f "$_root_dir/build_finished_$_target_cpu.log" ]; then
+elif [ -f "$_root_dir/build_finished_$_target_cpu.log" ]; then
   # For packaging
   _helium_version=$(python3 "$_main_repo/utils/helium_version.py" --tree "$_main_repo" --platform-tree "$_root_dir" --print)
 
@@ -78,6 +92,12 @@ if [ -f "$_root_dir/build_finished_$_target_cpu.log" ]; then
 
   ls -kahl release_asset/
   du -hs release_asset/
+fi
+
+if [ -n "${HELIUM_SKIP_CHECKPOINT:-}" ]; then
+  mkdir -p upload_part_build upload_logs
+  mv -vn ./*.log upload_logs/
+  exit 0
 fi
 
 gsync --file-system "$_src_dir"
