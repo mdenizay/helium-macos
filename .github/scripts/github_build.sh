@@ -7,8 +7,8 @@ _target_cpu="${1:-x86_64}"
 _root_dir="$(dirname "$(greadlink -f "$0")")"
 source "$_root_dir/devutils/shared.sh"
 epoch_job_start=$(cat "$_root_dir/epoch_job_start.txt")
-# Checkpoint every three hours, so that a frozen runner loses less work.
-_remaining_time=$(( 180*60 - $(date +%s) + epoch_job_start ))
+# Leave two hours of the six-hour job limit for artifact upload (slow on Intel).
+_remaining_time=$(( 240*60 - $(date +%s) + epoch_job_start ))
 
 if [ "$_remaining_time" -le 0 ]; then
     echo "No build time left in this job (remaining: ${_remaining_time}s)." >&2
