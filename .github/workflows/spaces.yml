@@ -15,6 +15,10 @@ on:
         description: "Run ID of a finished full build to build on top of (empty: full build)"
         required: false
         default: ""
+      os:
+        description: "Runner to build on; must match the one used by base_run"
+        required: false
+        default: "macos-26-intel"
 
 jobs:
   full:
@@ -22,12 +26,12 @@ jobs:
     uses: ./.github/workflows/building.yml
     with:
       arch: arm64
-      os: macos-latest
+      os: ${{ inputs.os }}
 
   # Applies patches/spaces on top of a full build's tree, rebuilding only what changed.
   incremental:
     if: ${{ inputs.base_run != '' }}
-    runs-on: macos-latest
+    runs-on: ${{ inputs.os }}
     env:
       HELIUM_SKIP_CHECKPOINT: "1"
     steps:
