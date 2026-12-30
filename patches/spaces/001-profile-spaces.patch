@@ -1,0 +1,1012 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -92,6 +92,7 @@
+ #include "chrome/browser/ui/cocoa/handoff_observer.h"
+ #import "chrome/browser/ui/cocoa/history_menu_bridge.h"
+ #import "chrome/browser/ui/cocoa/profiles/profile_menu_controller.h"
++#import "chrome/browser/ui/cocoa/profiles/profile_spaces_controller.h"
+ #import "chrome/browser/ui/cocoa/share_menu_controller.h"
+ #import "chrome/browser/ui/cocoa/tab_menu_bridge.h"
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+@@ -1879,6 +1880,11 @@
+           ProfilePicker::EntryPoint::kNewSessionOnExistingProcess));
+       return NO;
+     }
++  }
++
++  // Windows of other profiles may be hidden behind the one that was closed.
++  if (ProfileSpacesController::RevealHiddenWindow()) {
++    return NO;
+   }
+ 
+   base::FilePath lastProfilePath = GetStartupProfilePathMac();
+--- a/chrome/browser/ui/cocoa/BUILD.gn
++++ b/chrome/browser/ui/cocoa/BUILD.gn
+@@ -35,6 +35,7 @@
+     "l10n_util.h",
+     "main_menu_builder.h",
+     "profiles/profile_menu_controller.h",
++    "profiles/profile_spaces_controller.h",
+     "renderer_context_menu/chrome_swizzle_services_menu_updater.h",
+     "renderer_context_menu/render_view_context_menu_mac.h",
+     "renderer_context_menu/render_view_context_menu_mac_cocoa.h",
+@@ -95,6 +96,7 @@
+     "main_menu_builder.mm",
+     "main_menu_item.h",
+     "profiles/profile_menu_controller.mm",
++    "profiles/profile_spaces_controller.mm",
+     "renderer_context_menu/chrome_swizzle_services_menu_updater.mm",
+     "renderer_context_menu/render_view_context_menu_mac.mm",
+     "renderer_context_menu/render_view_context_menu_mac_cocoa.mm",
+--- a/chrome/browser/ui/cocoa/profiles/profile_menu_controller.mm
++++ b/chrome/browser/ui/cocoa/profiles/profile_menu_controller.mm
+@@ -24,6 +24,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#import "chrome/browser/ui/cocoa/profiles/profile_spaces_controller.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -95,6 +96,9 @@
+   // The controller for the profile submenu.
+   std::unique_ptr<AvatarMenu> _avatarMenu;
+ 
++  // Shows the windows of all profiles as a single window.
++  std::unique_ptr<ProfileSpacesController> _spacesController;
++
+   // The main menu item to which the profile menu is attached.
+   NSMenuItem* __strong _mainMenuItem;
+ }
+@@ -139,6 +143,7 @@
+ }
+ 
+ - (void)deinitialize {
++  _spacesController.reset();
+   _avatarMenu.reset();
+   _observer.reset();
+ }
+@@ -238,6 +243,7 @@
+   _avatarMenu = std::make_unique<AvatarMenu>(storage, _observer.get(),
+                                              /*browser=*/nullptr);
+   _avatarMenu->RebuildMenu();
++  _spacesController = std::make_unique<ProfileSpacesController>();
+ 
+   [self.menu addItem:[NSMenuItem separatorItem]];
+ 
+--- a/chrome/browser/ui/cocoa/profiles/profile_spaces_controller.h
++++ b/chrome/browser/ui/cocoa/profiles/profile_spaces_controller.h
+@@ -0,0 +1,119 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_COCOA_PROFILES_PROFILE_SPACES_CONTROLLER_H_
++#define CHROME_BROWSER_UI_COCOA_PROFILES_PROFILE_SPACES_CONTROLLER_H_
++
++#import <Cocoa/Cocoa.h>
++
++#include <memory>
++#include <optional>
++#include <set>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++
++class BrowserWindowInterface;
++
++// Presents the windows of different profiles as a single window. A window of
++// another profile takes over the place of the current one instead of appearing
++// next to it, and the replaced window is ordered out but stays alive. A
++// horizontal two-finger swipe over the browser UI (tab strip, sidebar or
++// toolbar), or Control-Command-Left/Right, moves between profiles.
++//
++// Incognito, guest, app and popup windows are left alone, and so are further
++// windows of the profile that is already showing.
++class ProfileSpacesController : public BrowserCollectionObserver {
++ public:
++  ProfileSpacesController();
++  ProfileSpacesController(const ProfileSpacesController&) = delete;
++  ProfileSpacesController& operator=(const ProfileSpacesController&) = delete;
++  ~ProfileSpacesController() override;
++
++  // Shows the most recently used hidden window, provided that no other window
++  // is showing or minimized. Returns whether a window was shown.
++  static bool RevealHiddenWindow();
++
++  // BrowserCollectionObserver:
++  void OnBrowserCreated(BrowserWindowInterface* browser) override;
++  void OnBrowserClosed(BrowserWindowInterface* browser) override;
++  void OnBrowserActivated(BrowserWindowInterface* browser) override;
++
++ private:
++  struct ProfileInfo;
++  struct Slide;
++  struct Gesture;
++
++  bool IsShown(BrowserWindowInterface* browser) const;
++
++  // Hides windows whose place was taken by the current window.
++  void ScheduleCollapse();
++  void Collapse();
++
++  // Input. Both return nil when the event was consumed.
++  NSEvent* HandleScroll(NSEvent* event);
++  NSEvent* HandleKeyDown(NSEvent* event);
++  void BeginSwipe();
++  void UpdateSwipe(CGFloat dx);
++  void EndSwipe(bool cancelled);
++
++  static std::vector<ProfileInfo> GetProfiles();
++  // The window to show for a profile: a hidden one if there is one, otherwise
++  // the most recently used one, otherwise null.
++  BrowserWindowInterface* FindWindowForProfile(const base::FilePath& path);
++  void SwitchWithoutSlide(const base::FilePath& path);
++
++  bool CanSlide(BrowserWindowInterface* from, BrowserWindowInterface* to);
++  void StartSlide(BrowserWindowInterface* from,
++                  BrowserWindowInterface* to,
++                  int direction);
++  void SetSlideOffset(CGFloat offset);
++  void SettleSlide(int id, bool commit, base::TimeDelta duration);
++  void FinishSlide(int id);
++  void FinishSlideNow();
++
++  void ShowHud(BrowserWindowInterface* over,
++               const std::vector<ProfileInfo>& profiles,
++               size_t index);
++  void HideHud(int generation);
++
++  // Session IDs of windows the user is meant to see, minimized ones included.
++  // Any other eligible window is hidden behind the current one, or new.
++  std::set<int32_t> shown_;
++  base::WeakPtr<BrowserWindowInterface> current_;
++
++  // Frame that a window taking over from another one should end up with. It is
++  // applied again once shown, as restoring a window may move it.
++  base::WeakPtr<BrowserWindowInterface> placed_;
++  NSRect placed_frame_ = NSZeroRect;
++
++  const std::unique_ptr<Gesture> gesture_;
++  bool swallow_momentum_ = false;
++
++  // Null unless a slide is in progress.
++  std::unique_ptr<Slide> slide_;
++  int next_slide_id_ = 1;
++
++  NSPanel* __strong hud_ = nil;
++  NSTextField* __strong hud_label_ = nil;
++  std::optional<size_t> hud_index_;
++  int hud_generation_ = 0;
++
++  id __strong scroll_monitor_ = nil;
++  id __strong key_monitor_ = nil;
++
++  // Leaked like the one in ProfileMenuController, which owns this object and
++  // outlives the collection.
++  base::ScopedObservation<GlobalBrowserCollection,
++                          BrowserCollectionObserver>::LeakedDanglingUntriaged
++      browser_collection_observation_{this};
++
++  base::WeakPtrFactory<ProfileSpacesController> weak_factory_{this};
++};
++
++#endif  // CHROME_BROWSER_UI_COCOA_PROFILES_PROFILE_SPACES_CONTROLLER_H_
+--- a/chrome/browser/ui/cocoa/profiles/profile_spaces_controller.mm
++++ b/chrome/browser/ui/cocoa/profiles/profile_spaces_controller.mm
+@@ -0,0 +1,811 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/cocoa/profiles/profile_spaces_controller.h"
++
++#include <Carbon/Carbon.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <cmath>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/lifetime/browser_shutdown.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/profiles/profile_window.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "components/sessions/core/session_id.h"
++#include "ui/base/base_window.h"
++#include "ui/gfx/native_ui_types.h"
++
++namespace {
++
++ProfileSpacesController* g_instance = nullptr;
++
++// Finger travel, in points, before a scroll is taken as a swipe or a scroll.
++constexpr CGFloat kAxisLockDistance = 6;
++// Finger travel that moves a whole window's width.
++constexpr CGFloat kFullSwipeDistance = 700;
++// Fraction of the width past which letting go switches profiles.
++constexpr CGFloat kCommitFraction = 0.25;
++// Finger speed, in points per event, at which a flick switches profiles.
++constexpr CGFloat kFlickVelocity = 9;
++
++constexpr base::TimeDelta kSettleDuration = base::Milliseconds(260);
++// Gives a window that was hidden time to draw before its slide starts.
++constexpr base::TimeDelta kKeyboardSlideDelay = base::Milliseconds(40);
++constexpr base::TimeDelta kLateWindowDelay = base::Milliseconds(700);
++constexpr base::TimeDelta kHudDuration = base::Milliseconds(900);
++
++NSWindow* WindowOf(BrowserWindowInterface* browser) {
++  if (!browser || !browser->GetWindow()) {
++    return nil;
++  }
++  return browser->GetWindow()->GetNativeWindow().GetNativeNSWindow();
++}
++
++bool IsEligible(BrowserWindowInterface* browser) {
++  return browser && !browser->IsDeleteScheduled() &&
++         browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++         browser->GetProfile()->IsRegularProfile() && WindowOf(browser);
++}
++
++bool IsFullscreen(NSWindow* window) {
++  return (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
++}
++
++// Whether the window is on the desktop, as opposed to hidden, in the Dock or in
++// a fullscreen space of its own.
++bool IsOnDesktop(NSWindow* window) {
++  return window.visible && !window.miniaturized && !IsFullscreen(window);
++}
++
++BrowserWindowInterface* FindEligibleBrowser(NSWindow* window) {
++  BrowserWindowInterface* result = nullptr;
++  if (!window) {
++    return result;
++  }
++  GlobalBrowserCollection::GetInstance()->ForEach(
++      [&](BrowserWindowInterface* browser) {
++        if (IsEligible(browser) && WindowOf(browser) == window) {
++          result = browser;
++          return false;
++        }
++        return true;
++      });
++  return result;
++}
++
++// Whether `event` is over browser UI rather than over web contents, which are
++// NSViews of their own inside the content view.
++bool IsOverBrowserUI(NSEvent* event) {
++  NSView* content = event.window.contentView;
++  const NSPoint point =
++      [content.superview convertPoint:event.locationInWindow fromView:nil];
++  if (!content || !NSPointInRect(point, content.frame)) {
++    return false;
++  }
++  NSView* hit = [content hitTest:point];
++  return !hit || hit == content;
++}
++
++void SetContentTranslation(NSWindow* window, CGFloat x) {
++  window.contentView.layer.sublayerTransform =
++      CATransform3DMakeTranslation(x, 0, 0);
++}
++
++void AnimateContentTranslation(NSWindow* window,
++                               CGFloat x,
++                               base::TimeDelta duration) {
++  CALayer* layer = window.contentView.layer;
++  CABasicAnimation* animation =
++      [CABasicAnimation animationWithKeyPath:@"sublayerTransform"];
++  animation.fromValue =
++      [NSValue valueWithCATransform3D:layer.sublayerTransform];
++  animation.toValue =
++      [NSValue valueWithCATransform3D:CATransform3DMakeTranslation(x, 0, 0)];
++  animation.duration = duration.InSecondsF();
++  animation.timingFunction =
++      [CAMediaTimingFunction functionWithControlPoints:0.22:0.8:0.3:1.0];
++  SetContentTranslation(window, x);
++  [layer addAnimation:animation forKey:@"heliumSpacesSlide"];
++}
++
++void ResetContentTranslation(NSWindow* window) {
++  [window.contentView.layer removeAnimationForKey:@"heliumSpacesSlide"];
++  window.contentView.layer.sublayerTransform = CATransform3DIdentity;
++}
++
++void SetWindowButtonsAlpha(NSWindow* window, CGFloat alpha) {
++  for (NSWindowButton button :
++       {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
++    [window standardWindowButton:button].alphaValue = alpha;
++  }
++}
++
++enum class GestureState { kIdle, kUndecided, kSwiping, kIgnored };
++
++}  // namespace
++
++struct ProfileSpacesController::ProfileInfo {
++  base::FilePath path;
++  std::u16string name;
++};
++
++// Two windows stacked at the same frame whose contents move side by side.
++// `direction` is 1 if `to` enters from the right and -1 if from the left.
++// `offset` runs from 0 (`from` fills the frame) to `width` (`to` does).
++struct ProfileSpacesController::Slide {
++  int id = 0;
++  base::WeakPtr<BrowserWindowInterface> from;
++  base::WeakPtr<BrowserWindowInterface> to;
++  int direction = 1;
++  CGFloat width = 0;
++  CGFloat offset = 0;
++  bool settling = false;
++  bool commit = false;
++  bool to_was_visible = false;
++  // State of `to`'s window to put back afterwards.
++  BOOL opaque = YES;
++  BOOL has_shadow = YES;
++  NSColor* __strong background = nil;
++};
++
++struct ProfileSpacesController::Gesture {
++  GestureState state = GestureState::kIdle;
++  base::WeakPtr<BrowserWindowInterface> from;
++  CGFloat dx = 0;
++  CGFloat dy = 0;
++  int direction = 0;
++  CGFloat width = 0;
++  CGFloat offset = 0;
++  CGFloat velocity = 0;
++  size_t from_index = 0;
++  size_t to_index = 0;
++  std::vector<ProfileInfo> profiles;
++};
++
++ProfileSpacesController::ProfileSpacesController()
++    : gesture_(std::make_unique<Gesture>()) {
++  g_instance = this;
++
++  auto* collection = GlobalBrowserCollection::GetInstance();
++  browser_collection_observation_.Observe(collection);
++
++  // Windows restored at startup can be older than this object.
++  collection->ForEach(
++      [this](BrowserWindowInterface* browser) {
++        if (IsEligible(browser) && WindowOf(browser).visible) {
++          current_ = browser->GetWeakPtr();
++          return false;
++        }
++        return true;
++      },
++      BrowserCollection::Order::kActivation);
++  ScheduleCollapse();
++
++  auto weak_this = weak_factory_.GetWeakPtr();
++  scroll_monitor_ = [NSEvent
++      addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
++                                   handler:^NSEvent*(NSEvent* event) {
++                                     return weak_this
++                                                ? weak_this->HandleScroll(event)
++                                                : event;
++                                   }];
++  key_monitor_ = [NSEvent
++      addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
++                                   handler:^NSEvent*(NSEvent* event) {
++                                     return weak_this
++                                                ? weak_this->HandleKeyDown(event)
++                                                : event;
++                                   }];
++}
++
++ProfileSpacesController::~ProfileSpacesController() {
++  [NSEvent removeMonitor:scroll_monitor_];
++  [NSEvent removeMonitor:key_monitor_];
++  [hud_ orderOut:nil];
++  g_instance = nullptr;
++}
++
++// static
++bool ProfileSpacesController::RevealHiddenWindow() {
++  if (!g_instance) {
++    return false;
++  }
++  BrowserWindowInterface* hidden = nullptr;
++  bool any_shown = false;
++  GlobalBrowserCollection::GetInstance()->ForEach(
++      [&](BrowserWindowInterface* browser) {
++        if (IsEligible(browser)) {
++          any_shown |= g_instance->IsShown(browser);
++          if (!hidden) {
++            hidden = browser;
++          }
++        }
++        return !any_shown;
++      },
++      BrowserCollection::Order::kActivation);
++  if (any_shown || !hidden) {
++    return false;
++  }
++  hidden->GetWindow()->Activate();
++  return true;
++}
++
++void ProfileSpacesController::OnBrowserCreated(
++    BrowserWindowInterface* browser) {
++  ScheduleCollapse();
++}
++
++void ProfileSpacesController::OnBrowserClosed(BrowserWindowInterface* browser) {
++  shown_.erase(browser->GetSessionID().id());
++  if (slide_ &&
++      (slide_->from.get() == browser || slide_->to.get() == browser)) {
++    FinishSlideNow();
++  }
++  if (current_.get() == browser) {
++    current_.reset();
++  }
++}
++
++void ProfileSpacesController::OnBrowserActivated(
++    BrowserWindowInterface* browser) {
++  if (!IsEligible(browser)) {
++    return;
++  }
++  if (slide_) {
++    if (slide_->from.get() == browser || slide_->to.get() == browser) {
++      return;
++    }
++    FinishSlideNow();
++  }
++
++  BrowserWindowInterface* previous = current_.get();
++  current_ = browser->GetWeakPtr();
++  if (previous == browser) {
++    shown_.insert(browser->GetSessionID().id());
++    return;
++  }
++
++  // A new or hidden window takes the place of another profile's window. One
++  // that was already showing next to it was just clicked, so leave both be.
++  if (previous && IsEligible(previous) && !IsShown(browser) &&
++      previous->GetProfile() != browser->GetProfile() &&
++      IsOnDesktop(WindowOf(previous)) && !IsFullscreen(WindowOf(browser))) {
++    shown_.erase(previous->GetSessionID().id());
++    placed_ = browser->GetWeakPtr();
++    placed_frame_ = WindowOf(previous).frame;
++    [WindowOf(browser) setFrame:placed_frame_ display:NO];
++  }
++  shown_.insert(browser->GetSessionID().id());
++  ScheduleCollapse();
++}
++
++bool ProfileSpacesController::IsShown(BrowserWindowInterface* browser) const {
++  return shown_.contains(browser->GetSessionID().id());
++}
++
++void ProfileSpacesController::ScheduleCollapse() {
++  auto runner = base::SingleThreadTaskRunner::GetCurrentDefault();
++  runner->PostTask(FROM_HERE, base::BindOnce(&ProfileSpacesController::Collapse,
++                                             weak_factory_.GetWeakPtr()));
++  // Session restore may show windows late and without activating them.
++  runner->PostDelayedTask(FROM_HERE,
++                          base::BindOnce(&ProfileSpacesController::Collapse,
++                                         weak_factory_.GetWeakPtr()),
++                          kLateWindowDelay);
++}
++
++void ProfileSpacesController::Collapse() {
++  BrowserWindowInterface* current = current_.get();
++  if (slide_ || NSApp.hidden || browser_shutdown::IsTryingToQuit() ||
++      !IsEligible(current) || !IsOnDesktop(WindowOf(current))) {
++    return;
++  }
++
++  if (placed_.get() == current) {
++    [WindowOf(current) setFrame:placed_frame_ display:YES];
++  }
++  placed_.reset();
++  shown_.insert(current->GetSessionID().id());
++
++  std::vector<base::WeakPtr<BrowserWindowInterface>> to_hide;
++  GlobalBrowserCollection::GetInstance()->ForEach(
++      [&](BrowserWindowInterface* browser) {
++        if (browser == current || !IsEligible(browser) || IsShown(browser) ||
++            !WindowOf(browser).visible) {
++          return true;
++        }
++        if (browser->GetProfile() == current->GetProfile() ||
++            IsFullscreen(WindowOf(browser))) {
++          shown_.insert(browser->GetSessionID().id());
++        } else {
++          to_hide.push_back(browser->GetWeakPtr());
++        }
++        return true;
++      });
++  for (auto& browser : to_hide) {
++    if (browser) {
++      browser->GetWindow()->Hide();
++    }
++  }
++}
++
++NSEvent* ProfileSpacesController::HandleScroll(NSEvent* event) {
++  // Momentum follows a gesture; it belongs to whoever handled the gesture.
++  if (event.momentumPhase != NSEventPhaseNone) {
++    return swallow_momentum_ ? nil : event;
++  }
++
++  const NSEventPhase phase = event.phase;
++  if (phase & (NSEventPhaseMayBegin | NSEventPhaseBegan)) {
++    if (gesture_->state == GestureState::kSwiping) {
++      EndSwipe(/*cancelled=*/true);
++    }
++    *gesture_ = Gesture();
++    swallow_momentum_ = false;
++
++    BrowserWindowInterface* browser = FindEligibleBrowser(event.window);
++    if (!browser || event.window.attachedSheet || !IsOverBrowserUI(event)) {
++      gesture_->state = GestureState::kIgnored;
++      return event;
++    }
++    if (slide_) {
++      // Swiping again before the last slide came to rest continues from there.
++      FinishSlideNow();
++      if (!IsShown(browser) && current_) {
++        browser = current_.get();
++      }
++    }
++    gesture_->state = GestureState::kUndecided;
++    gesture_->from = browser->GetWeakPtr();
++  }
++
++  if (gesture_->state == GestureState::kIdle ||
++      gesture_->state == GestureState::kIgnored) {
++    return event;
++  }
++
++  if (phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
++    if (gesture_->state == GestureState::kSwiping) {
++      EndSwipe(/*cancelled=*/(phase & NSEventPhaseCancelled) != 0);
++    }
++    *gesture_ = Gesture();
++    // Views saw the start of this gesture, so let it see the end too.
++    return event;
++  }
++
++  // Follow the fingers, whether or not natural scrolling is on.
++  const CGFloat dx = event.directionInvertedFromDevice ? event.scrollingDeltaX
++                                                       : -event.scrollingDeltaX;
++  if (gesture_->state == GestureState::kUndecided) {
++    gesture_->dx += dx;
++    gesture_->dy += event.scrollingDeltaY;
++    const CGFloat x = std::abs(gesture_->dx);
++    const CGFloat y = std::abs(gesture_->dy);
++    if (std::max(x, y) < kAxisLockDistance) {
++      return event;
++    }
++    if (x < 1.5 * y) {
++      gesture_->state = GestureState::kIgnored;
++      return event;
++    }
++    BeginSwipe();
++    return gesture_->state == GestureState::kSwiping ? nil : event;
++  }
++
++  UpdateSwipe(dx);
++  return nil;
++}
++
++NSEvent* ProfileSpacesController::HandleKeyDown(NSEvent* event) {
++  constexpr NSEventModifierFlags kModifiers =
++      NSEventModifierFlagShift | NSEventModifierFlagControl |
++      NSEventModifierFlagOption | NSEventModifierFlagCommand;
++  if ((event.modifierFlags & kModifiers) !=
++          (NSEventModifierFlagControl | NSEventModifierFlagCommand) ||
++      (event.keyCode != kVK_LeftArrow && event.keyCode != kVK_RightArrow)) {
++    return event;
++  }
++
++  FinishSlideNow();
++  BrowserWindowInterface* from = FindEligibleBrowser(NSApp.keyWindow);
++  if (!from || NSApp.keyWindow.attachedSheet) {
++    return event;
++  }
++  const std::vector<ProfileInfo> profiles = GetProfiles();
++  const auto it = std::ranges::find(profiles, from->GetProfile()->GetPath(),
++                                    &ProfileInfo::path);
++  if (it == profiles.end() || profiles.size() < 2) {
++    return event;
++  }
++
++  const int direction = event.keyCode == kVK_RightArrow ? 1 : -1;
++  const size_t index =
++      (it - profiles.begin() + profiles.size() + direction) % profiles.size();
++  ShowHud(from, profiles, index);
++
++  BrowserWindowInterface* to = FindWindowForProfile(profiles[index].path);
++  if (!to || !CanSlide(from, to)) {
++    SwitchWithoutSlide(profiles[index].path);
++    return nil;
++  }
++  StartSlide(from, to, direction);
++  if (slide_) {
++    slide_->settling = true;
++    slide_->commit = true;
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&ProfileSpacesController::SettleSlide,
++                       weak_factory_.GetWeakPtr(), slide_->id, /*commit=*/true,
++                       kSettleDuration),
++        kKeyboardSlideDelay);
++  }
++  return nil;
++}
++
++void ProfileSpacesController::BeginSwipe() {
++  gesture_->state = GestureState::kIgnored;
++  BrowserWindowInterface* from = gesture_->from.get();
++  if (!IsEligible(from)) {
++    return;
++  }
++
++  gesture_->profiles = GetProfiles();
++  const auto it = std::ranges::find(
++      gesture_->profiles, from->GetProfile()->GetPath(), &ProfileInfo::path);
++  if (it == gesture_->profiles.end()) {
++    return;
++  }
++  // Contents move with the fingers, so moving left brings in the next profile.
++  gesture_->direction = gesture_->dx < 0 ? 1 : -1;
++  gesture_->from_index = it - gesture_->profiles.begin();
++  if ((gesture_->direction < 0 && gesture_->from_index == 0) ||
++      (gesture_->direction > 0 &&
++       gesture_->from_index + 1 == gesture_->profiles.size())) {
++    return;
++  }
++  gesture_->to_index = gesture_->from_index + gesture_->direction;
++  gesture_->width = NSWidth(WindowOf(from).frame);
++  gesture_->state = GestureState::kSwiping;
++  swallow_momentum_ = true;
++
++  // Without a window to slide to, only the indicator follows the swipe and the
++  // profile is opened at the end.
++  BrowserWindowInterface* to =
++      FindWindowForProfile(gesture_->profiles[gesture_->to_index].path);
++  if (to && CanSlide(from, to)) {
++    StartSlide(from, to, gesture_->direction);
++  }
++  UpdateSwipe(0);
++}
++
++void ProfileSpacesController::UpdateSwipe(CGFloat dx) {
++  const CGFloat forward = -gesture_->direction * dx;
++  const CGFloat gain = std::max(1.0, gesture_->width / kFullSwipeDistance);
++  gesture_->offset =
++      std::clamp(gesture_->offset + forward * gain, 0.0, gesture_->width);
++  gesture_->velocity = 0.4 * gesture_->velocity + 0.6 * forward;
++  if (slide_ && !slide_->settling) {
++    SetSlideOffset(gesture_->offset);
++  }
++  if (gesture_->from) {
++    const bool passed = gesture_->offset > kCommitFraction * gesture_->width;
++    ShowHud(gesture_->from.get(), gesture_->profiles,
++            passed ? gesture_->to_index : gesture_->from_index);
++  }
++}
++
++void ProfileSpacesController::EndSwipe(bool cancelled) {
++  // A flick commits early, and flicking back cancels.
++  const bool commit =
++      !cancelled && gesture_->velocity > -kFlickVelocity &&
++      (gesture_->offset > kCommitFraction * gesture_->width ||
++       (gesture_->offset > 0 && gesture_->velocity > kFlickVelocity));
++  if (gesture_->from) {
++    ShowHud(gesture_->from.get(), gesture_->profiles,
++            commit ? gesture_->to_index : gesture_->from_index);
++  }
++
++  if (slide_ && !slide_->settling) {
++    const CGFloat left =
++        commit ? gesture_->width - gesture_->offset : gesture_->offset;
++    const double fraction = gesture_->width > 0 ? left / gesture_->width : 0;
++    SettleSlide(slide_->id, commit,
++                kSettleDuration * std::clamp(fraction * 1.4, 0.4, 1.0));
++  } else if (!slide_ && commit) {
++    SwitchWithoutSlide(gesture_->profiles[gesture_->to_index].path);
++  }
++}
++
++// static
++std::vector<ProfileSpacesController::ProfileInfo>
++ProfileSpacesController::GetProfiles() {
++  // Same order as in the profile menu.
++  std::vector<ProfileInfo> profiles;
++  for (ProfileAttributesEntry* entry :
++       g_browser_process->profile_manager()
++           ->GetProfileAttributesStorage()
++           .GetAllProfilesAttributesSortedByNameWithCheck()) {
++    if (!entry->IsOmitted() && !entry->IsSigninRequired()) {
++      profiles.push_back({entry->GetPath(), entry->GetName()});
++    }
++  }
++  return profiles;
++}
++
++BrowserWindowInterface* ProfileSpacesController::FindWindowForProfile(
++    const base::FilePath& path) {
++  BrowserWindowInterface* hidden = nullptr;
++  BrowserWindowInterface* shown = nullptr;
++  GlobalBrowserCollection::GetInstance()->ForEach(
++      [&](BrowserWindowInterface* browser) {
++        if (IsEligible(browser) && browser->GetProfile()->GetPath() == path) {
++          BrowserWindowInterface*& slot = IsShown(browser) ? shown : hidden;
++          if (!slot) {
++            slot = browser;
++          }
++        }
++        return !hidden;
++      },
++      BrowserCollection::Order::kActivation);
++  return hidden ? hidden : shown;
++}
++
++void ProfileSpacesController::SwitchWithoutSlide(const base::FilePath& path) {
++  // OnBrowserActivated() puts the window in place.
++  if (BrowserWindowInterface* browser = FindWindowForProfile(path)) {
++    browser->GetWindow()->Activate();
++  } else {
++    profiles::SwitchToProfile(path, /*always_create=*/false);
++  }
++}
++
++bool ProfileSpacesController::CanSlide(BrowserWindowInterface* from,
++                                       BrowserWindowInterface* to) {
++  return from != to && IsOnDesktop(WindowOf(from)) &&
++         !WindowOf(to).miniaturized && !IsFullscreen(WindowOf(to));
++}
++
++void ProfileSpacesController::StartSlide(BrowserWindowInterface* from,
++                                         BrowserWindowInterface* to,
++                                         int direction) {
++  NSWindow* from_window = WindowOf(from);
++  NSWindow* to_window = WindowOf(to);
++
++  slide_ = std::make_unique<Slide>();
++  const int id = next_slide_id_++;
++  slide_->id = id;
++  slide_->from = from->GetWeakPtr();
++  slide_->to = to->GetWeakPtr();
++  slide_->direction = direction;
++  slide_->width = NSWidth(from_window.frame);
++  slide_->to_was_visible = to_window.visible;
++  slide_->opaque = to_window.opaque;
++  slide_->has_shadow = to_window.hasShadow;
++  slide_->background = to_window.backgroundColor;
++
++  // The entering window goes on top, see-through where its contents have not
++  // arrived yet. The other way around it would count as occluded and not draw.
++  // The window below keeps providing the shadow and the window buttons.
++  to_window.opaque = NO;
++  to_window.backgroundColor = NSColor.clearColor;
++  to_window.hasShadow = NO;
++  SetWindowButtonsAlpha(to_window, 0);
++  [to_window setFrame:from_window.frame display:NO];
++  SetSlideOffset(0);
++  if (!to_window.visible) {
++    to->GetWindow()->ShowInactive();
++  }
++  if (slide_ && slide_->id == id) {
++    [to_window orderWindow:NSWindowAbove relativeTo:from_window.windowNumber];
++  }
++}
++
++void ProfileSpacesController::SetSlideOffset(CGFloat offset) {
++  slide_->offset = offset;
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  SetContentTranslation(WindowOf(slide_->from.get()),
++                        -slide_->direction * offset);
++  SetContentTranslation(WindowOf(slide_->to.get()),
++                        slide_->direction * (slide_->width - offset));
++  [CATransaction commit];
++}
++
++void ProfileSpacesController::SettleSlide(int id,
++                                          bool commit,
++                                          base::TimeDelta duration) {
++  if (!slide_ || slide_->id != id) {
++    return;
++  }
++  slide_->settling = true;
++  slide_->commit = commit;
++  if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    FinishSlide(id);
++    return;
++  }
++
++  const CGFloat offset = commit ? slide_->width : 0;
++  slide_->offset = offset;
++  auto weak_this = weak_factory_.GetWeakPtr();
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  CATransaction.completionBlock = ^{
++    if (weak_this) {
++      weak_this->FinishSlide(id);
++    }
++  };
++  AnimateContentTranslation(WindowOf(slide_->from.get()),
++                            -slide_->direction * offset, duration);
++  AnimateContentTranslation(WindowOf(slide_->to.get()),
++                            slide_->direction * (slide_->width - offset),
++                            duration);
++  [CATransaction commit];
++}
++
++void ProfileSpacesController::FinishSlideNow() {
++  if (slide_) {
++    FinishSlide(slide_->id);
++  }
++}
++
++void ProfileSpacesController::FinishSlide(int id) {
++  if (!slide_ || slide_->id != id) {
++    return;
++  }
++  // Showing and hiding windows below calls back into this object.
++  const std::unique_ptr<Slide> finished = std::move(slide_);
++  const Slide& slide = *finished;
++  BrowserWindowInterface* from =
++      IsEligible(slide.from.get()) ? slide.from.get() : nullptr;
++  BrowserWindowInterface* to =
++      IsEligible(slide.to.get()) ? slide.to.get() : nullptr;
++  // If one of the windows closed meanwhile, stay with the other.
++  const bool commit = to && (slide.commit || !from);
++
++  if (commit) {
++    if (from) {
++      shown_.erase(from->GetSessionID().id());
++    }
++    shown_.insert(to->GetSessionID().id());
++    current_ = to->GetWeakPtr();
++  }
++
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  if (NSWindow* window = WindowOf(slide.to.get())) {
++    if (to && !commit && !slide.to_was_visible) {
++      to->GetWindow()->Hide();
++    }
++    ResetContentTranslation(window);
++    window.opaque = slide.opaque;
++    window.backgroundColor = slide.background;
++    window.hasShadow = slide.has_shadow;
++    SetWindowButtonsAlpha(window, 1);
++  }
++  if (commit) {
++    to->GetWindow()->Activate();
++    if (from) {
++      from->GetWindow()->Hide();
++    }
++  }
++  if (NSWindow* window = WindowOf(slide.from.get())) {
++    ResetContentTranslation(window);
++  }
++  [CATransaction commit];
++}
++
++void ProfileSpacesController::ShowHud(BrowserWindowInterface* over,
++                                      const std::vector<ProfileInfo>& profiles,
++                                      size_t index) {
++  if (!hud_) {
++    hud_ = [[NSPanel alloc]
++        initWithContentRect:NSMakeRect(0, 0, 160, 56)
++                  styleMask:NSWindowStyleMaskBorderless |
++                            NSWindowStyleMaskNonactivatingPanel
++                    backing:NSBackingStoreBuffered
++                      defer:YES];
++    hud_.releasedWhenClosed = NO;
++    hud_.opaque = NO;
++    hud_.backgroundColor = NSColor.clearColor;
++    hud_.ignoresMouseEvents = YES;
++    hud_.level = NSFloatingWindowLevel;
++    hud_.collectionBehavior = NSWindowCollectionBehaviorTransient |
++                              NSWindowCollectionBehaviorIgnoresCycle |
++                              NSWindowCollectionBehaviorFullScreenAuxiliary;
++
++    NSVisualEffectView* background =
++        [[NSVisualEffectView alloc] initWithFrame:hud_.contentView.bounds];
++    background.material = NSVisualEffectMaterialHUDWindow;
++    background.state = NSVisualEffectStateActive;
++    background.wantsLayer = YES;
++    background.layer.cornerRadius = 14;
++    background.layer.masksToBounds = YES;
++    hud_.contentView = background;
++
++    hud_label_ = [NSTextField labelWithString:@""];
++    hud_label_.maximumNumberOfLines = 2;
++    [background addSubview:hud_label_];
++  }
++
++  // The indicator stays up as long as this keeps being called.
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&ProfileSpacesController::HideHud,
++                     weak_factory_.GetWeakPtr(), ++hud_generation_),
++      kHudDuration);
++  if (hud_index_ == index) {
++    return;
++  }
++  hud_index_ = index;
++
++  NSMutableParagraphStyle* style = [[NSMutableParagraphStyle alloc] init];
++  style.alignment = NSTextAlignmentCenter;
++  style.lineBreakMode = NSLineBreakByTruncatingTail;
++  NSMutableAttributedString* text = [[NSMutableAttributedString alloc]
++      initWithString:base::SysUTF16ToNSString(profiles[index].name)
++          attributes:@{
++            NSFontAttributeName : [NSFont systemFontOfSize:14
++                                                    weight:NSFontWeightSemibold],
++            NSForegroundColorAttributeName : NSColor.labelColor,
++          }];
++  for (size_t i = 0; i < profiles.size(); ++i) {
++    [text appendAttributedString:
++              [[NSAttributedString alloc]
++                  initWithString:i == 0 ? @"\n\u25CF" : @" \u25CF"
++                      attributes:@{
++                        NSFontAttributeName : [NSFont systemFontOfSize:8],
++                        NSForegroundColorAttributeName :
++                                i == index ? NSColor.labelColor
++                                           : NSColor.tertiaryLabelColor,
++                      }]];
++  }
++  [text addAttribute:NSParagraphStyleAttributeName
++               value:style
++               range:NSMakeRange(0, text.length)];
++  hud_label_.attributedStringValue = text;
++
++  const NSSize fitting = hud_label_.fittingSize;
++  const CGFloat text_width = std::min<CGFloat>(std::ceil(fitting.width), 280);
++  const NSSize size =
++      NSMakeSize(std::max<CGFloat>(text_width + 40, 120), fitting.height + 22);
++  const NSRect frame = WindowOf(over).frame;
++  [hud_ setFrame:NSMakeRect(std::round(NSMidX(frame) - size.width / 2),
++                            NSMinY(frame) + 48, size.width, size.height)
++         display:YES];
++  hud_label_.frame = NSMakeRect((size.width - text_width) / 2, 11, text_width,
++                                fitting.height);
++  hud_.alphaValue = 1;
++  [hud_ orderFrontRegardless];
++}
++
++void ProfileSpacesController::HideHud(int generation) {
++  if (generation != hud_generation_) {
++    return;
++  }
++  hud_index_.reset();
++  auto weak_this = weak_factory_.GetWeakPtr();
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.2;
++        hud_.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        if (weak_this && weak_this->hud_generation_ == generation) {
++          [weak_this->hud_ orderOut:nil];
++        }
++      }];
++}
