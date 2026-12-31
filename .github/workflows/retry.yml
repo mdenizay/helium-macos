@@ -1,0 +1,41 @@
+name: Retry unassigned builds
+# Restarts a spaces build when GitHub never gave one of its jobs a machine.
+# Real build errors are left alone.
+on:
+  workflow_run:
+    workflows: [Build Helium Spaces]
+    types: [completed]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency: retry
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          read -r id state attempt < <(gh api "repos/$R/actions/workflows/spaces.yml/runs?per_page=1" \
+            -q '.workflow_runs[0]|"\(.id) \(.status)/\(.conclusion) \(.run_attempt)"')
+          echo "run $id: $state, attempt $attempt"
+          case "$state" in completed/failure|completed/cancelled) ;; *) exit 0 ;; esac
+          [ "$attempt" -lt 40 ] || { echo "too many attempts"; exit 1; }
+          jobs=$(gh api "repos/$R/actions/runs/$id/jobs?per_page=100" \
+            -q '.jobs[]|select(.conclusion=="failure" or .conclusion=="cancelled")|.id')
+          [ -n "$jobs" ] || exit 0
+          for job in $jobs; do
+            gh api "repos/$R/check-runs/$job/annotations" -q '.[].message' \
+              | grep -q 'not acquired by Runner' || { echo "job $job failed for another reason"; exit 0; }
+          done
+          gh api -X POST "repos/$R/actions/runs/$id/rerun-failed-jobs"
+          echo "restarted"
